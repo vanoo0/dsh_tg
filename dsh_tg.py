@@ -37,6 +37,10 @@ def load_config():
     return cfg
 
 
+APP_CLOSED = ("Приложение DSH Desktop закрыто или в нём не подключён плагин. Откройте приложение, подождите полминуты и повторите. "
+              "Если не помогло, запустите install_desktop.bat и перезапустите приложение.")
+
+
 class DshError(Exception):
     """DSH ответила отказом."""
 
@@ -51,6 +55,10 @@ class Dsh:
     def __init__(self, cfg, load, store):
         self.cfg, self.load, self.store = cfg, load, store
         self.url, self.proc, self.link = urlsplit(cfg["dsh_url"]), None, None
+        home = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
+        self.link_file, self.link_lock = home / "dsh-tg-link.txt", threading.Lock()
+        # Есть профиль приложения DSH Desktop - работаем с приложением, dsh web не запускаем.
+        self.desktop = cfg.get("desktop", (home / "profiles" / "desktop").is_dir())
 
     def http(self, method, path, body=None, cookie=None, wait=40):
         kind = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
@@ -68,7 +76,22 @@ class Dsh:
     def call(self, name, **request):
         return self.remote("session/" + name, {"_request" if name == "list" else "request": request})
 
+    def follow_desktop(self):
+        """Адрес приложения меняется при каждом его запуске, новую ссылку пишет плагин desktop-plugin."""
+        with self.link_lock:
+            try:
+                link = self.link_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                raise DshError(APP_CLOSED) from None
+            if link != self.link:
+                self.url = urlsplit(link)
+                if not self.login(link):
+                    raise DshError(APP_CLOSED)
+                self.link = link
+
     def remote(self, method, args):
+        if self.desktop:
+            self.follow_desktop()
         body = json.dumps({"type": "client-request", "rpcId": uuid.uuid4().hex, "method": method, "payload": {"args": args}})
         status, _, raw = self.http("POST", "/api/" + method, body, self.load())
         if status == 401:
@@ -108,7 +131,9 @@ class Dsh:
         try:
             return self.call("list")
         except OSError:
-            pass
+            if self.desktop:
+                self.link = None
+                raise DshError(APP_CLOSED) from None
         except DshLogin:
             if self.link and self.login(self.link):
                 return self.call("list")
@@ -518,7 +543,7 @@ class Bot:
         while True:
             try:
                 self.dsh.ensure()
-                return log("DSH подключена:", self.cfg["dsh_url"])
+                return log("DSH подключена:", "приложение Desktop" if self.dsh.desktop else self.cfg["dsh_url"])
             except DshLogin:
                 print("\nDSH уже запущена. Вставьте ссылку вида " + self.cfg["dsh_url"] + "/?token=..., которую она напечатала при запуске,\n"
                       "или закройте ту DSH и нажмите Enter: скрипт запустит её сам.", flush=True)
@@ -526,6 +551,8 @@ class Bot:
                 if link and not self.dsh.login(link):
                     print("Ссылка не подошла.", flush=True)
             except DshError as e:
+                if self.dsh.desktop:  # приложение можно открыть и позже
+                    return log(e)
                 sys.exit(str(e))
 
     def main(self):
