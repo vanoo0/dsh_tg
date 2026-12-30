@@ -79,7 +79,7 @@ class Dsh:
         self.cfg, self.load, self.store = cfg, load, store
         self.url, self.proc, self.link = urlsplit(cfg["dsh_url"]), None, None
         home = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
-        self.link_file, self.link_lock = home / "dsh-tg-link.txt", threading.Lock()
+        self.link_file, self.link_lock, self.open_lock = home / "dsh-tg-link.txt", threading.Lock(), threading.Lock()
         # Есть профиль приложения DSH Desktop - работаем с приложением, dsh web не запускаем.
         self.desktop = cfg.get("desktop", (home / "profiles" / "desktop").is_dir())
 
@@ -183,6 +183,61 @@ class Dsh:
         tail = (HERE / "dsh_web.log").read_text(encoding="utf-8", errors="replace").strip()[-1500:]
         raise DshError(("DSH не напечатала ссылку для входа за отведённое время" if code is None else f"DSH закрылась при запуске, код {code}")
                        + ". Её вывод (dsh_web.log):\n" + (tail or "(пусто)"))
+
+    def find_app(self):
+        """Путь к приложению DSH Desktop или его ярлыку."""
+        if self.cfg.get("app"):
+            return self.cfg["app"] if Path(self.cfg["app"]).exists() else None
+        if not WIN:
+            return None
+        import winreg
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):  # приложение само записывает себя для ссылок dsh://
+            try:
+                command = winreg.QueryValue(root, r"Software\Classes\dsh\shell\open\command")
+            except OSError:
+                continue
+            exe = re.match(r'"([^"]+\.exe)"|(\S+\.exe)', command or "", re.I)
+            if exe and Path(exe[1] or exe[2]).is_file():
+                return exe[1] or exe[2]
+        links = [x for base in ("APPDATA", "ProgramData") if os.environ.get(base)
+                 for x in (Path(os.environ[base]) / "Microsoft/Windows/Start Menu/Programs").rglob("*.lnk")
+                 if re.match(r"(deepseek harness|dsh desktop)", x.stem, re.I)]
+        return str(min(links, key=lambda x: len(x.stem))) if links else None
+
+    def open_app(self, say, stopped=lambda: False):
+        """Если приложение Desktop закрыто, открывает его и ждёт подключения. False = владелец остановил ожидание."""
+        if not self.desktop:
+            return True
+        with self.open_lock:
+            try:
+                self.call("list")
+                return True
+            except (OSError, http.client.HTTPException):
+                self.link = None
+            except DshError as e:
+                if str(e) != APP_CLOSED:
+                    raise
+            app = self.find_app() if self.cfg.get("open_app", True) else None
+            if not app:
+                raise DshError(APP_CLOSED)
+            log("Открываю приложение DSH:", app)
+            say("DSH закрыта, открываю приложение. Это может занять минуту.")
+            # Через Проводник: иначе DSH станет дочерней программой бота и закроется при его перезапуске.
+            subprocess.Popen(["explorer.exe", app] if WIN else [app], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=not WIN)
+            until = time.time() + float(self.cfg.get("start_sec", 180))
+            while time.time() < until:
+                if stopped():
+                    return False
+                time.sleep(1)
+                try:
+                    self.call("list")
+                    log("DSH подключена: приложение Desktop")
+                    return True
+                except (OSError, http.client.HTTPException, DshError, DshLogin):
+                    self.link = None
+            raise DshError("Открыл приложение DSH, но подключиться к нему не получилось. Посмотрите его окно: возможно, оно ждёт вас "
+                           "или обновляется. Если там всё в порядке, запустите install_desktop.bat и перезапустите приложение.")
 
     def close(self):
         """Закрывает только ту DSH, которую запустил этот скрипт."""
@@ -847,6 +902,7 @@ class Bot:
 
     def send_file(self, name):
         try:
+            self.dsh.open_app(self.say)
             self.say_file(name)
         except Exception as e:
             log("Файл не отправлен:", type(e).__name__, e)
@@ -968,7 +1024,9 @@ class Bot:
             if job is old:
                 self.say(f"Бот перезапущен. Продолжаю задание, которое не успел закончить: «{short(job['text'])}»\nОтменить его и очередь: /stop")
             try:
-                if job["text"] == "/new":
+                if not self.dsh.open_app(self.say, lambda: self.stopping):
+                    answer = "Остановлено."
+                elif job["text"] == "/new":
                     self.dsh.ensure()
                     answer = "Начата новая сессия." + self.new_session()
                 else:
@@ -986,6 +1044,7 @@ class Bot:
 
     def show_sessions(self):
         try:
+            self.dsh.open_app(self.say)
             self.shown = self.dsh.sessions()[:10]
             lines = [f"{i}. {title(s)}" + (" (выбрана)" if s["sessionId"] == self.state["session"] else "") for i, s in enumerate(self.shown, 1)]
             keys = [(f"{i}. {title(s)}"[:60], "s:" + s["sessionId"]) for i, s in enumerate(self.shown, 1) if len(s["sessionId"]) < 60]
@@ -995,6 +1054,7 @@ class Bot:
 
     def use(self, session):
         try:
+            self.dsh.open_app(self.say)
             found = next((s for s in self.dsh.sessions() if s["sessionId"] == session), None)
             if not found:
                 return self.say("Этой сессии уже нет. Список: /sessions")
@@ -1005,6 +1065,7 @@ class Bot:
 
     def choose_model(self, session, m):
         try:
+            self.dsh.open_app(self.say)
             self.dsh.call("selectModel", sessionId=session, **m)
             self.say(f"Модель сессии: {m['model']}. DSH запомнила её и для новых сессий.")
         except Exception as e:
@@ -1012,6 +1073,7 @@ class Bot:
 
     def show_models(self, number, word=""):
         try:
+            self.dsh.open_app(self.say)
             ready, _ = self.dsh.models()
             session = self.state["session"]
             if number:
