@@ -32,14 +32,9 @@ function Get-LastLine {
     return [string]$line
 }
 
-function New-Icon([System.Drawing.Color]$color) {
-    $bitmap = New-Object System.Drawing.Bitmap(16, 16)
-    $canvas = [System.Drawing.Graphics]::FromImage($bitmap)
-    $brush = New-Object System.Drawing.SolidBrush($color)
-    $canvas.SmoothingMode = 'AntiAlias'
-    $canvas.FillEllipse($brush, 1, 1, 14, 14)
-    $canvas.Dispose()
-    return [System.Drawing.Icon]::FromHandle($bitmap.GetHicon())
+function New-Icon([string]$name) {
+    $size = [System.Windows.Forms.SystemInformation]::SmallIconSize
+    return New-Object System.Drawing.Icon((Join-Path $here "icons\$name.ico"), $size)
 }
 
 function Show-Note([string]$text, [string]$kind) {
@@ -83,8 +78,8 @@ function Stop-Bot {
 
 $bot = $null
 $works = $false
-$green = New-Icon ([System.Drawing.Color]::LimeGreen)
-$red = New-Icon ([System.Drawing.Color]::Crimson)
+$green = New-Icon 'on'
+$red = New-Icon 'off'
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $state = $menu.Items.Add('Бот')
