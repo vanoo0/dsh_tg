@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 WIN = os.name == "nt"
 HELP = ("Пишите задание обычным текстом.\n"
         "/sessions - список сессий DSH\n/use 2 - перейти в сессию номер 2 из списка\n/new - новая сессия\n"
+        "/model - список моделей, /model 2 - выбрать вторую\n"
         "/stop - остановить задание и очистить очередь\n/status - что сейчас происходит")
 
 
@@ -65,14 +66,15 @@ class Dsh:
             conn.close()
 
     def call(self, name, **request):
-        field = "_request" if name == "list" else "request"
-        body = json.dumps({"type": "client-request", "rpcId": uuid.uuid4().hex, "method": "session/" + name,
-                           "payload": {"args": {field: request}}})
-        status, _, raw = self.http("POST", "/api/session/" + name, body, self.load())
+        return self.remote("session/" + name, {"_request" if name == "list" else "request": request})
+
+    def remote(self, method, args):
+        body = json.dumps({"type": "client-request", "rpcId": uuid.uuid4().hex, "method": method, "payload": {"args": args}})
+        status, _, raw = self.http("POST", "/api/" + method, body, self.load())
         if status == 401:
             raise DshLogin()
         if status != 200:
-            raise DshError(f"DSH не поддерживает session/{name} (HTTP {status}), нужна версия 0.2.2 или новее")
+            raise DshError(f"DSH не поддерживает {method} (HTTP {status}), нужна версия 0.2.2 или новее")
         result = json.loads(raw)["result"]
         if not result["ok"]:
             raise DshError(result["error"].get("message") or result["error"].get("code"))
@@ -134,9 +136,24 @@ class Dsh:
         else:
             os.killpg(self.proc.pid, signal.SIGTERM)
 
+    def models(self):
+        """Модели, готовые к работе: те, что DSH показывает в своём списке выбора."""
+        found = self.remote("models/catalog", {})
+        ready = [{"provider": g["id"], "model": m["id"]} for g in found["groups"] for m in g["models"]]
+        return ready, found.get("default") or {}
+
     def sessions(self):
         items = [s for s in self.call("list")["items"] if not s.get("blank") and s.get("origin") != "subagent"]
         return sorted(items, key=lambda s: -s["updatedAt"])
+
+
+def model_of(s):
+    used = ((s.get("projections") or {}).get("values") or {}).get("modelSelection") or {}
+    return used.get("next") or used.get("lastUsed") or {}
+
+
+def same(a, b):
+    return bool(a) and (a.get("provider"), a.get("model")) == (b.get("provider"), b.get("model"))
 
 
 def title(s):
@@ -231,11 +248,27 @@ class Bot:
             self.save()
 
     def new_session(self):
-        cwd = self.cfg.get("project")
-        if not cwd:  # папка та же, что у текущей сессии
-            cwd = next((s.get("cwd") for s in self.dsh.sessions() if s["sessionId"] == self.state["session"]), None)
-        made = self.dsh.call("create", **({"cwd": str(Path(cwd))} if cwd else {}))
-        self.attach(made["sessionId"], "новая")
+        """Новая сессия с папкой и моделью прежней. Возвращает строку о модели для ответа в чат."""
+        known = self.dsh.sessions()
+        old = next((x for x in known if x["sessionId"] == self.state["session"]), known[0] if known else {})
+        cwd = self.cfg.get("project") or old.get("cwd")
+        made = self.dsh.call("create", **({"cwd": str(Path(cwd))} if cwd else {}))["sessionId"]
+        self.attach(made, "новая")
+        try:
+            ready, default = self.dsh.models()
+        except DshError as e:
+            log("Список моделей недоступен:", e)
+            return ""
+        if not ready:
+            return ("\nВ этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, добавьте свою модель, "
+                    "потом выберите её здесь: /model")
+        # Модель прежней сессии, затем по умолчанию, затем единственная готовая.
+        for want in [model_of(old)] + [model_of(x) for x in known] + [default] + (ready if len(ready) == 1 else []):
+            if any(same(want, m) for m in ready):
+                if not same(want, default):
+                    self.dsh.call("selectModel", sessionId=made, **want)
+                return "\nМодель: " + want["model"]
+        return "\nМодель не выбрана, выберите: /model"
 
     def pick_session(self):
         """Первое сообщение без выбранной сессии идёт в ту, где работали последней."""
@@ -244,7 +277,9 @@ class Bot:
             self.attach(last[0]["sessionId"], title(last[0]))
             self.say(f"Работаю в сессии «{title(last[0])}». Другая: /sessions, новая: /new")
         else:
-            self.new_session()
+            note = self.new_session().strip()
+            if note:
+                self.say(note)
 
     def typing(self, job):
         while self.state["running"] is job:
@@ -281,7 +316,8 @@ class Bot:
             return "Остановлено." + (f"\n\nПоследний ответ:\n{answer}" if answer else "")
         error = reason.get("error")
         error = error.get("message") if isinstance(error, dict) else error
-        return f"DSH не закончила задание: {error or reason.get('kind') or 'причина не указана'}"
+        hint = "\n\nУ выбранной модели нет ключа. Выберите свою: /model" if "no API key" in str(error) else ""
+        return f"DSH не закончила задание: {error or reason.get('kind') or 'причина не указана'}{hint}"
 
     def stop_job(self, job):
         """Останавливает своё задание, не трогая чужой ход, запущенный из окна DSH."""
@@ -347,8 +383,7 @@ class Bot:
             try:
                 if job["text"] == "/new":
                     self.dsh.ensure()
-                    self.new_session()
-                    answer = "Начата новая сессия."
+                    answer = "Начата новая сессия." + self.new_session()
                 else:
                     answer = self.run_job(job)
             except DshLogin:
@@ -367,6 +402,24 @@ class Bot:
             self.say("\n".join(lines) + "\n\nПерейти: /use номер" if lines else "Сессий пока нет.")
         except Exception as e:
             self.say(f"Не получилось прочитать сессии: {e or 'DSH требует вход'}")
+
+    def show_models(self, number):
+        try:
+            ready, _ = self.dsh.models()
+            session = self.state["session"]
+            if number:
+                if number > len(ready):
+                    return self.say("Нет такого номера: /model")
+                if not session:
+                    return self.say("Сначала выберите сессию: /sessions или /new")
+                self.dsh.call("selectModel", sessionId=session, **ready[number - 1])
+                return self.say(f"Модель сессии: {ready[number - 1]['model']}. DSH запомнила её и для новых сессий.")
+            now = next((model_of(x) for x in self.dsh.call("list")["items"] if x["sessionId"] == session), {})
+            lines = [f"{i}. {m['model']} ({m['provider']})" + (" - выбрана" if same(now, m) else "") for i, m in enumerate(ready[:50], 1)]
+            self.say("\n".join(lines) + "\n\nВыбрать: /model номер" if lines else
+                     "В этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, и добавьте свою модель.")
+        except Exception as e:
+            self.say(f"Не получилось: {e or 'DSH требует вход'}")
 
     # --- входящие сообщения ---
     def on_message(self, m):
@@ -396,6 +449,9 @@ class Bot:
             self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nСессия: {self.state['title'] or 'выберется по первому сообщению'}")
         elif command == "/sessions":
             threading.Thread(target=self.show_sessions, daemon=True).start()
+        elif re.fullmatch(r"/model\s*\d*", command):
+            number = int(re.sub(r"\D", "", command) or 0)
+            threading.Thread(target=self.show_models, args=(number,), daemon=True).start()
         elif re.fullmatch(r"/use\s*\d+", command):
             n = int(re.sub(r"\D", "", command))
             if 1 <= n <= len(self.shown):
