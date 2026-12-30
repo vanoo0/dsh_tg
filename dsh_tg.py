@@ -900,18 +900,28 @@ class Bot:
             self.dsh.close()
 
 
-if __name__ == "__main__":
+def start():
     config = load_config()
-    threading.Thread(target=screen, daemon=True).start()
     guard = socket.socket()  # вторая копия на том же ПК не запустится
     try:
         guard.bind(("127.0.0.1", int(config.get("guard_port", 47831))))
     except OSError:
-        sys.exit("Скрипт уже запущен в другом окне.")
+        sys.exit("Скрипт уже запущен: в другом окне или скрыто, со значком в трее.")
+    Bot(config).main()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=screen, daemon=True).start()
     try:
-        Bot(config).main()
+        start()
     except KeyboardInterrupt:
         log("Остановлено с клавиатуры")
+    except SystemExit as e:  # причина нужна и в журнале: при запуске из трея окна нет
+        log(e.code)
+        sys.exit(1)
+    except Exception as e:
+        log("Бот остановился из-за ошибки:", type(e).__name__, e)
+        raise
     finally:
         until = time.time() + 1  # дать окну допечатать, но не ждать замершее
         while SCREEN.unfinished_tasks and time.time() < until:
