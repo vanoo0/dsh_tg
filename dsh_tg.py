@@ -283,27 +283,36 @@ class Bot:
             self.save()
 
     def new_session(self):
-        """Новая сессия с папкой и моделью прежней. Возвращает строку о модели для ответа в чат."""
+        """Новая сессия с папкой и моделью прежней. Возвращает строки о проекте и модели для ответа в чат."""
         known = self.dsh.sessions()
         old = next((x for x in known if x["sessionId"] == self.state["session"]), known[0] if known else {})
         cwd = self.cfg.get("project") or old.get("cwd")
-        made = self.dsh.call("create", **({"cwd": str(Path(cwd))} if cwd else {}))["sessionId"]
+        place, note = {}, "\nВ приложении она появится после первого сообщения, внизу списка, вне проектов."
+        if cwd:
+            place = {"cwd": str(Path(cwd))}
+            try:  # с одной папкой сессия не попадает в проект; для папки уже известного проекта DSH вернёт его же
+                project = self.dsh.remote("workspace/create", {"request": {"path": place["cwd"]}})["workspace"]
+                place = {"workspaceId": project["workspaceId"]}
+                note = f"\nПроект: {project['title']}. В приложении сессия появится после первого сообщения."
+            except (DshError, KeyError) as e:
+                log("Проект для папки не найден:", e)
+        made = self.dsh.call("create", **place)["sessionId"]
         self.attach(made, "новая")
         try:
             ready, default = self.dsh.models()
         except DshError as e:
             log("Список моделей недоступен:", e)
-            return ""
+            return note
         if not ready:
-            return ("\nВ этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, добавьте свою модель, "
+            return note + ("\nВ этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, добавьте свою модель, "
                     "потом выберите её здесь: /model")
         # Модель прежней сессии, затем по умолчанию, затем единственная готовая.
         for want in [model_of(old)] + [model_of(x) for x in known] + [default] + (ready if len(ready) == 1 else []):
             if any(same(want, m) for m in ready):
                 if not same(want, default):
                     self.dsh.call("selectModel", sessionId=made, **want)
-                return "\nМодель: " + want["model"]
-        return "\nМодель не выбрана, выберите: /model"
+                return note + "\nМодель: " + want["model"]
+        return note + "\nМодель не выбрана, выберите: /model"
 
     def pick_session(self):
         """Первое сообщение без выбранной сессии идёт в ту, где работали последней."""
