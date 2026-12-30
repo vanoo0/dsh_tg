@@ -1,16 +1,19 @@
 """Телеграм-бот для DeepSeek Harness (DSH). Запуск: start.bat, настройки: config.json.
 
-Сообщение владельца -> dsh --profile headless --json (текст через stdin) -> итоговый ответ в чат.
-Ответ отправляет этот скрипт, а не модель. Нужен только Python 3.8+, без пакетов.
+Сообщение владельца уходит в сессию работающей DSH (dsh web), ту же, что видна в её окне,
+с выбранной там моделью. Ответ в чат отправляет этот скрипт, а не модель.
+Нужен только Python 3.8+, без пакетов.
 """
-import json, os, re, secrets, shutil, signal, socket, subprocess, sys, threading, time
+import http.client, json, os, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, uuid
 import urllib.error, urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WIN = os.name == "nt"
 HELP = ("Пишите задание обычным текстом.\n"
-        "/new - новый диалог\n/stop - остановить задание и очистить очередь\n/status - что сейчас происходит")
+        "/sessions - список сессий DSH\n/use 2 - перейти в сессию номер 2 из списка\n/new - новая сессия\n"
+        "/stop - остановить задание и очистить очередь\n/status - что сейчас происходит")
 
 
 def log(*parts):
@@ -27,18 +30,117 @@ def load_config():
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     if not re.fullmatch(r"\d+:[\w-]+", cfg.get("token", "")):
         sys.exit("config.json: в token нужен токен отдельного бота из @BotFather.")
-    project = Path(cfg.get("project", "")).resolve()
-    if not cfg.get("project") or not project.is_dir():
-        sys.exit("config.json: папка project не найдена: " + str(cfg.get("project")))
-    # DSH может писать в project, поэтому скрипт и токен не должны лежать внутри неё.
-    if project == HERE or project in HERE.parents:
-        sys.exit("config.json: папка project не должна содержать папку этого скрипта.")
-    cfg["project"] = str(project)
-    dsh = shutil.which(cfg.get("dsh") or "dsh")
-    if not dsh:
-        sys.exit("Команда dsh не найдена. Установите: npm install -g @deepseek-ai/dsh")
-    cfg["dsh"] = dsh
+    if cfg.get("project") and not Path(cfg["project"]).is_dir():
+        sys.exit("config.json: папка project не найдена: " + cfg["project"])
+    cfg["dsh_url"] = cfg.get("dsh_url", "http://127.0.0.1:3080").rstrip("/")
     return cfg
+
+
+class DshError(Exception):
+    """DSH ответила отказом."""
+
+
+class DshLogin(Exception):
+    """DSH работает, но не пускает: нужна ссылка с токеном."""
+
+
+class Dsh:
+    """Локальный API работающей DSH."""
+
+    def __init__(self, cfg, load, store):
+        self.cfg, self.load, self.store = cfg, load, store
+        self.url, self.proc, self.link = urlsplit(cfg["dsh_url"]), None, None
+
+    def http(self, method, path, body=None, cookie=None, wait=40):
+        kind = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
+        conn = kind(self.url.hostname, self.url.port, timeout=wait)
+        try:
+            head = {"Content-Type": "application/json"}
+            if cookie:
+                head["Cookie"] = cookie
+            conn.request(method, path, body, head)
+            r = conn.getresponse()
+            return r.status, r.getheader("Set-Cookie"), r.read()
+        finally:
+            conn.close()
+
+    def call(self, name, **request):
+        field = "_request" if name == "list" else "request"
+        body = json.dumps({"type": "client-request", "rpcId": uuid.uuid4().hex, "method": "session/" + name,
+                           "payload": {"args": {field: request}}})
+        status, _, raw = self.http("POST", "/api/session/" + name, body, self.load())
+        if status == 401:
+            raise DshLogin()
+        if status != 200:
+            raise DshError(f"DSH не поддерживает session/{name} (HTTP {status}), нужна версия 0.2.2 или новее")
+        result = json.loads(raw)["result"]
+        if not result["ok"]:
+            raise DshError(result["error"].get("message") or result["error"].get("code"))
+        return result["value"]
+
+    def login(self, link):
+        """Меняет ссылку из окна DSH на cookie: он живёт 30 дней и переживает перезапуск DSH."""
+        m = re.search(r"[?&]token=([\w-]+)", link or "")
+        if not m:
+            return False
+        status, cookie, _ = self.http("GET", "/?token=" + m.group(1))
+        if status != 303 or not cookie:
+            return False
+        self.store(cookie.split(";")[0])
+        return True
+
+    def read_output(self, proc):
+        with open(HERE / "dsh_web.log", "w", encoding="utf-8") as f:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace")
+                if "token=" in line:
+                    self.link = line
+                f.write(re.sub(r"token=[\w-]+", "token=***", line))
+                f.flush()
+
+    def ensure(self):
+        """Подключается к DSH, а если она не запущена, запускает её. DshLogin = нужна ссылка от человека."""
+        try:
+            return self.call("list")
+        except OSError:
+            pass
+        except DshLogin:
+            if self.link and self.login(self.link):
+                return self.call("list")
+            raise
+        exe = shutil.which(self.cfg.get("dsh") or "dsh")
+        if not exe:
+            raise DshError("DSH не запущена, а команда dsh не найдена. Запустите DSH сами.")
+        if not self.proc or self.proc.poll() is not None:
+            log("DSH не запущена, запускаю", exe)
+            self.link = None
+            self.proc = subprocess.Popen([exe, "web", "--port", str(self.url.port or 80)], cwd=self.cfg.get("project") or str(Path.home()),
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=not WIN)
+            threading.Thread(target=self.read_output, args=(self.proc,), daemon=True).start()
+        for _ in range(120):
+            if self.link and self.login(self.link):
+                return self.call("list")
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        raise DshError("DSH не запустилась, причина в dsh_web.log")
+
+    def close(self):
+        """Закрывает только ту DSH, которую запустил этот скрипт."""
+        if not self.proc or self.proc.poll() is not None:
+            return
+        if WIN:  # dsh.cmd запускает node, поэтому нужно всё дерево процессов
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+
+    def sessions(self):
+        items = [s for s in self.call("list")["items"] if not s.get("blank") and s.get("origin") != "subagent"]
+        return sorted(items, key=lambda s: -s["updatedAt"])
+
+
+def title(s):
+    return ((s.get("projections") or {}).get("values") or {}).get("title") or s["sessionId"]
 
 
 class TgError(Exception):
@@ -53,18 +155,25 @@ class Bot:
         self.api = cfg.get("api", "https://api.telegram.org") + "/bot" + cfg["token"] + "/"
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
-        self.proc, self.started, self.stopped = None, 0.0, None
-        self.state = {"offset": 0, "owner": None, "session": None, "queue": [], "running": None, "outbox": []}
+        self.started, self.stopping, self.shown = 0.0, False, []
+        self.state = {"offset": 0, "owner": None, "session": None, "title": "", "cookie": None,
+                      "queue": [], "running": None, "outbox": []}
         self.state_file = HERE / "state.json"
         if self.state_file.exists():
             self.state.update(json.loads(self.state_file.read_text(encoding="utf-8")))
         self.code = None
+        self.dsh = Dsh(cfg, lambda: self.state["cookie"], self.keep_cookie)
 
     # --- состояние и Телеграм ---
     def save(self):  # вызывать под self.lock
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.state_file)
+
+    def keep_cookie(self, value):
+        with self.lock:
+            self.state["cookie"] = value
+            self.save()
 
     def call(self, method, wait=20, **args):
         req = urllib.request.Request(self.api + method, json.dumps(args).encode(), {"Content-Type": "application/json"})
@@ -115,111 +224,149 @@ class Bot:
                 self.state["outbox"].pop(0)
                 self.save()
 
-    # --- запуск DSH ---
-    def kill(self, why):
+    # --- работа с сессией DSH ---
+    def attach(self, session, name):
         with self.lock:
-            proc = self.proc
-            if not proc or proc.poll() is not None:
-                return False
-            self.stopped = why
-        if WIN:  # dsh.cmd запускает node, поэтому нужно всё дерево процессов
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        return True
+            self.state["session"], self.state["title"] = session, name
+            self.save()
 
-    def typing(self, proc):
-        while proc.poll() is None:
+    def new_session(self):
+        cwd = self.cfg.get("project")
+        if not cwd:  # папка та же, что у текущей сессии
+            cwd = next((s.get("cwd") for s in self.dsh.sessions() if s["sessionId"] == self.state["session"]), None)
+        made = self.dsh.call("create", **({"cwd": str(Path(cwd))} if cwd else {}))
+        self.attach(made["sessionId"], "новая")
+
+    def pick_session(self):
+        """Первое сообщение без выбранной сессии идёт в ту, где работали последней."""
+        last = self.dsh.sessions()
+        if last:
+            self.attach(last[0]["sessionId"], title(last[0]))
+            self.say(f"Работаю в сессии «{title(last[0])}». Другая: /sessions, новая: /new")
+        else:
+            self.new_session()
+
+    def typing(self, job):
+        while self.state["running"] is job:
             try:
                 self.call("sendChatAction", wait=5, chat_id=self.state["owner"], action="typing")
             except Exception:
                 pass
-            try:
-                proc.wait(4)
-            except subprocess.TimeoutExpired:
-                pass
+            time.sleep(4)
 
-    def run_dsh(self, text):
-        cmd = [self.cfg["dsh"], "--profile", "headless", "--json",
-               "--permission-mode", self.cfg.get("permission_mode", "workspace-write"), "--approval-policy", "never"]
-        with self.lock:
-            if self.state["session"]:
-                cmd += ["--session-id", self.state["session"]]
-        limit = float(self.cfg.get("timeout_min", 30))
-        final, error = None, ""
-        with open(HERE / "dsh_stderr.log", "w+b") as err:
-            with self.lock:
-                if self.state["running"] is None:  # /stop успел раньше запуска
-                    return "Остановлено."
-                self.stopped, self.started = None, time.time()
-                proc = self.proc = subprocess.Popen(cmd, cwd=self.cfg["project"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                    stderr=err, start_new_session=not WIN)
-            timer = threading.Timer(limit * 60, self.kill, [f"Остановлено: прошло {limit:g} мин."])
-            timer.daemon = True
-            timer.start()
-            threading.Thread(target=self.typing, args=(proc,), daemon=True).start()
-            try:
-                try:
-                    proc.stdin.write(text.encode("utf-8"))
-                    proc.stdin.close()
-                except OSError:
-                    pass  # dsh уже вышел, причина будет ниже
-                for raw in proc.stdout:
-                    try:
-                        event = json.loads(raw.decode("utf-8", "replace"))
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    kind = event.get("type")
-                    if kind == "session" and re.fullmatch(r"[\w.:-]+", str(event.get("sessionId", ""))):
-                        with self.lock:
-                            self.state["session"] = event["sessionId"]
-                            self.save()
-                    elif kind == "final":
-                        final = event
-                    elif kind == "error":
-                        error = str(event.get("message", ""))
-                code = proc.wait()
-            finally:
-                timer.cancel()
-            err.seek(0)
-            tail = err.read().decode("utf-8", "replace").strip()[-600:]
-        if self.stopped:
-            return self.stopped
-        answer = str((final or {}).get("text") or "").strip()
-        reason = ((final or {}).get("reason") or {}).get("kind")
-        if code == 0 and reason == "completed":
+    def look(self, job):
+        """Ищет в журнале сессии своё сообщение и конец его хода. Возвращает ответ или None."""
+        page = self.dsh.call("events", address={"kind": "session", "sessionId": job["session"]}, maxMessages=40 if job.get("seq") else 200)
+        events = [r["event"] for r in page["records"]]
+        for e in events:
+            if e["type"] == "user/message" and (e["data"].get("source") or {}).get("rpcId") == job["id"]:
+                with self.lock:
+                    job["seq"] = e["seq"]
+                    self.save()
+        if not job.get("seq"):
+            return None
+        after = [e for e in events if e["seq"] > job["seq"]]
+        end = next((e for e in after if e["type"] == "turn/end"), None)
+        if not end:
+            return None
+        answer = ""
+        for e in after:
+            if e["type"] == "assistant/message" and e["seq"] < end["seq"]:
+                text = "".join(b.get("text", "") for b in e["data"]["message"]["content"] if b.get("type") == "text").strip()
+                answer = text or answer
+        reason = end["data"].get("reason") or {}
+        if reason.get("kind") == "completed":
             return answer or "DSH закончила без текста ответа."
-        log("Ошибка DSH, код", code, "причина", reason, "|", error, "|", tail)
-        return (f"DSH не закончила задание (код {code}).\n{error or tail or 'Причина не указана.'}"
-                + (f"\n\nПоследний ответ:\n{answer}" if answer else "")
-                + "\n\nЕсли ошибка повторяется, начните новый диалог: /new")
+        if reason.get("kind") == "aborted":
+            return "Остановлено." + (f"\n\nПоследний ответ:\n{answer}" if answer else "")
+        error = reason.get("error")
+        error = error.get("message") if isinstance(error, dict) else error
+        return f"DSH не закончила задание: {error or reason.get('kind') or 'причина не указана'}"
+
+    def stop_job(self, job):
+        """Останавливает своё задание, не трогая чужой ход, запущенный из окна DSH."""
+        if job.get("seq"):
+            self.dsh.call("cancel", sessionId=job["session"])
+            return None
+        for item in self.dsh.call("state", sessionId=job["session"]).get("queue") or []:
+            if item.get("rpcId") == job["id"]:
+                self.dsh.call("updateQueue", sessionId=job["session"], itemId=item["id"], action={"kind": "remove"})
+                return "Остановлено, задание убрано из очереди DSH."
+        self.stopping = True  # задание как раз начинается, повторим на следующем круге
+        return None
+
+    def run_job(self, job):
+        sent = asked = offline = False
+        while True:
+            try:
+                if not sent:
+                    if not job.get("session"):
+                        if not self.state["session"]:
+                            self.pick_session()
+                        with self.lock:
+                            job["session"] = self.state["session"]
+                            self.save()
+                    # Повтор с тем же requestId DSH принимает один раз, поэтому после сбоя он безопасен.
+                    self.dsh.call("prompt", requestId=job["id"], sessionId=job["session"], mode="queue",
+                                  content=[{"type": "text", "text": job["text"]}])
+                    sent = True
+                if self.stopping:
+                    self.stopping = False
+                    done = self.stop_job(job)
+                    if done:
+                        return done
+                answer = self.look(job)
+                if answer is not None:
+                    return answer
+                waits = bool(self.dsh.call("state", sessionId=job["session"]).get("pendingInput"))
+                if waits and not asked:
+                    self.say("DSH ждёт вашего ответа или разрешения в своём окне. Отсюда ответить нельзя, можно только /stop.")
+                asked, offline = waits, False
+            except (OSError, http.client.HTTPException) as e:
+                if self.stopping and not sent:
+                    self.stopping = False
+                    return "Остановлено."
+                if not offline:
+                    log("Нет связи с DSH:", type(e).__name__, e)
+                offline, sent = True, False
+                self.dsh.ensure()
+            time.sleep(1.5)
 
     def worker(self):
         while True:
             with self.lock:
-                while not self.state["queue"]:
+                while not self.state["queue"] and not self.state["running"]:
                     self.wake.wait()
-                text = self.state["running"] = self.state["queue"].pop(0)
-                self.save()
-            if text == "/new":
-                with self.lock:
-                    self.state["session"] = None
-                answer = "Начат новый диалог."
-            else:
-                log("Задание:", text[:80].replace("\n", " "))
-                try:
-                    answer = self.run_dsh(text)
-                except Exception as e:
-                    log("Сбой запуска:", type(e).__name__, e)
-                    answer = f"Не удалось запустить DSH: {e}"
+                if not self.state["running"]:
+                    self.state["running"] = self.state["queue"].pop(0)
+                    self.stopping = False
+                    self.save()
+                job, self.started = self.state["running"], time.time()
+            threading.Thread(target=self.typing, args=(job,), daemon=True).start()
+            log("Задание:", job["text"][:80].replace("\n", " "))
+            try:
+                if job["text"] == "/new":
+                    self.dsh.ensure()
+                    self.new_session()
+                    answer = "Начата новая сессия."
+                else:
+                    answer = self.run_job(job)
+            except DshLogin:
+                answer = "DSH требует вход. Перезапустите start.bat и вставьте в окно ссылку, которую напечатала DSH."
+            except Exception as e:
+                log("Сбой:", type(e).__name__, e)
+                answer = f"Не получилось: {e}\n\nЕсли сессия недоступна, выберите другую: /sessions или /new"
             with self.lock:
-                self.proc, self.state["running"] = None, None
+                self.state["running"] = None
                 self.say(answer)
+
+    def show_sessions(self):
+        try:
+            self.shown = self.dsh.sessions()[:10]
+            lines = [f"{i}. {title(s)}" + (" (выбрана)" if s["sessionId"] == self.state["session"] else "") for i, s in enumerate(self.shown, 1)]
+            self.say("\n".join(lines) + "\n\nПерейти: /use номер" if lines else "Сессий пока нет.")
+        except Exception as e:
+            self.say(f"Не получилось прочитать сессии: {e or 'DSH требует вход'}")
 
     # --- входящие сообщения ---
     def on_message(self, m):
@@ -245,15 +392,21 @@ class Bot:
         if command in ("/start", "/help"):
             self.say(HELP)
         elif command == "/status":
-            busy = f"Работаю {int((time.time() - self.started) / 60)} мин." if self.proc else "Свободна."
-            self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nДиалог: {self.state['session'] or 'новый'}\nПапка: {self.cfg['project']}")
+            busy = f"Работаю {int((time.time() - self.started) / 60)} мин." if self.state["running"] else "Свободна."
+            self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nСессия: {self.state['title'] or 'выберется по первому сообщению'}")
+        elif command == "/sessions":
+            threading.Thread(target=self.show_sessions, daemon=True).start()
+        elif re.fullmatch(r"/use\s*\d+", command):
+            n = int(re.sub(r"\D", "", command))
+            if 1 <= n <= len(self.shown):
+                self.attach(self.shown[n - 1]["sessionId"], title(self.shown[n - 1]))
+                self.say(f"Следующие сообщения пойдут в сессию «{self.state['title']}».")
+            else:
+                self.say("Нет такого номера. Сначала /sessions")
         elif command == "/stop":
             self.state["queue"].clear()
-            had = self.state["running"] is not None
-            if had and not self.proc:
-                self.state["running"] = None
-            if had:
-                threading.Thread(target=self.kill, args=("Остановлено.",), daemon=True).start()
+            if self.state["running"]:
+                self.stopping = True
             else:
                 self.say("Сейчас заданий нет.")
         elif not text:
@@ -263,7 +416,7 @@ class Bot:
         else:
             if self.state["running"] is not None:
                 self.say("Принято, выполню после текущего задания.")
-            self.state["queue"].append("/new" if command == "/new" else text)
+            self.state["queue"].append({"id": "tg-" + uuid.uuid4().hex, "text": "/new" if command == "/new" else text})
             self.wake.notify_all()
 
     def new_code(self):
@@ -296,23 +449,34 @@ class Bot:
                     self.state["offset"] = u["update_id"] + 1
                     self.save()
 
+    def connect_dsh(self):
+        while True:
+            try:
+                self.dsh.ensure()
+                return log("DSH подключена:", self.cfg["dsh_url"])
+            except DshLogin:
+                print("\nDSH уже запущена. Вставьте ссылку вида " + self.cfg["dsh_url"] + "/?token=..., которую она напечатала при запуске,\n"
+                      "или закройте ту DSH и нажмите Enter: скрипт запустит её сам.", flush=True)
+                link = input("> ").strip()
+                if link and not self.dsh.login(link):
+                    print("Ссылка не подошла.", flush=True)
+            except DshError as e:
+                sys.exit(str(e))
+
     def main(self):
+        self.connect_dsh()
         with self.lock:
-            lost, self.state["running"] = self.state["running"], None
             if self.cfg.get("owner"):
                 self.state["owner"] = int(self.cfg["owner"])
             if self.state["owner"] is None:
                 self.new_code()
-            if lost and lost != "/new":  # само не повторяем: часть действий могла уже выполниться
-                self.say("Скрипт перезапущен, это задание прервано и не повторяется:\n" + lost[:300])
             self.save()
-        log("Запущено. Папка:", self.cfg["project"], "| dsh:", self.cfg["dsh"])
         for job in (self.sender, self.worker):
             threading.Thread(target=job, daemon=True).start()
         try:
             self.listen()
         finally:
-            self.kill("Скрипт закрыт.")
+            self.dsh.close()
 
 
 if __name__ == "__main__":
