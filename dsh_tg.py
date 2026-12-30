@@ -4,7 +4,7 @@
 с выбранной там моделью. Ответ в чат отправляет этот скрипт, а не модель.
 Нужен только Python 3.8+, без пакетов.
 """
-import http.client, json, os, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, uuid
+import base64, http.client, json, os, re, secrets, shutil, signal, socket, ssl, subprocess, sys, threading, time, uuid
 import urllib.error, urllib.request
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -101,7 +101,7 @@ class Dsh:
         result = json.loads(raw)["result"]
         if not result["ok"]:
             raise DshError(result["error"].get("message") or result["error"].get("code"))
-        return result["value"]
+        return result.get("value")
 
     def login(self, link):
         """Меняет ссылку из окна DSH на cookie: он живёт 30 дней и переживает перезапуск DSH."""
@@ -195,6 +195,110 @@ def title(s):
     return ((s.get("projections") or {}).get("values") or {}).get("title") or s["sessionId"]
 
 
+class Feed:
+    """Поток событий DSH (WebSocket): по нему она присылает вопросы и запросы разрешений."""
+
+    def __init__(self, dsh):
+        url, self.buf, self.part = dsh.url, b"", b""
+        self.sock = socket.create_connection((url.hostname, url.port or (443 if url.scheme == "https" else 80)), 10)
+        try:
+            if url.scheme == "https":
+                self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=url.hostname)
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall((f"GET /api/remote.mux HTTP/1.1\r\nHost: {url.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nCookie: {dsh.load() or ''}\r\n\r\n").encode())
+            while b"\r\n\r\n" not in self.buf:
+                self.more()
+            head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+            if b" 101 " not in head.split(b"\r\n")[0] + b" ":
+                raise OSError("DSH не открыла поток событий: " + head.split(b"\r\n")[0].decode("latin-1"))
+            self.send(1, json.dumps({"type": "open", "streamId": "tg", "endpoint": "$events", "payload": {"args": {}}}).encode())
+        except BaseException:
+            self.close()
+            raise
+
+    def more(self):
+        data = self.sock.recv(65536)
+        if not data:
+            raise OSError("DSH закрыла поток событий")
+        self.buf += data
+
+    def send(self, kind, data):
+        size = len(data)
+        head = bytes([0x80 | kind]) + (bytes([0x80 | size]) if size < 126 else b"\xfe" + size.to_bytes(2, "big"))
+        mask = os.urandom(4)
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def frame(self):
+        """Один кадр из накопленного или None, если он ещё не пришёл целиком."""
+        if len(self.buf) < 2:
+            return None
+        size, start = self.buf[1] & 127, 2
+        if size > 125:
+            start = 4 if size == 126 else 10
+            if len(self.buf) < start:
+                return None
+            size = int.from_bytes(self.buf[2:start], "big")
+        if len(self.buf) < start + size:
+            return None
+        first, data = self.buf[0], self.buf[start:start + size]
+        self.buf = self.buf[start + size:]
+        return first & 128, first & 15, data
+
+    def read(self, wait):
+        """Ждёт до wait секунд и возвращает пришедшие события."""
+        found, until = [], time.time() + wait
+        while True:
+            got = self.frame()
+            if got:
+                last, kind, data = got
+                if kind == 8:
+                    raise OSError("DSH закрыла поток событий")
+                if kind == 9:
+                    self.send(10, data)
+                if kind > 2:
+                    continue
+                self.part += data
+                if last:
+                    message, self.part = json.loads(self.part), b""
+                    if message["type"] != "item":
+                        raise OSError("DSH прервала поток событий")
+                    if message["value"]["type"] != "emit":  # остальные уведомления боту не нужны
+                        found.append(message["value"])
+                continue
+            left = until - time.time()
+            if found or left <= 0:
+                return found
+            self.sock.settimeout(left)
+            try:
+                self.more()
+            except (socket.timeout, ssl.SSLWantReadError):
+                return found
+            finally:
+                self.sock.settimeout(10)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def arguments(value, call):
+    """Находит в событиях сессии аргументы вызова инструмента с номером call."""
+    if isinstance(value, dict):
+        if call in (value.get("id"), value.get("callId"), value.get("toolCallId")):
+            for name in ("arguments", "args", "input"):
+                if value.get(name):
+                    return value[name]
+        value = list(value.values())
+    for x in value if isinstance(value, list) else ():
+        found = arguments(x, call)
+        if found:
+            return found
+    return None
+
+
 class TgError(Exception):
     def __init__(self, code, text, wait=0):
         super().__init__(f"{code} {text}")
@@ -214,6 +318,7 @@ class Bot:
         if self.state_file.exists():
             self.state.update(json.loads(self.state_file.read_text(encoding="utf-8")))
         self.code = None
+        self.feed, self.feed_after, self.asks = None, 0.0, {}  # вопросы DSH по номеру события, первый показан в чате
         self.dsh = Dsh(cfg, lambda: self.state["cookie"], self.keep_cookie)
 
     # --- состояние и Телеграм ---
@@ -239,8 +344,8 @@ class Bot:
                 body = {}
             raise TgError(e.code, body.get("description", ""), (body.get("parameters") or {}).get("retry_after", 0)) from None
 
-    def say(self, text):
-        """Ставит ответ в сохраняемую очередь: обрыв связи или перезапуск его не теряет."""
+    def say(self, text, keys=None):
+        """Ставит ответ в сохраняемую очередь: обрыв связи или перезапуск его не теряет. keys = кнопки под ним."""
         with self.lock:
             text = text.strip() or "(пустой ответ)"
             while text:
@@ -250,7 +355,7 @@ class Bot:
                     cut = 3500 if cut < 0 else cut
                 part, text = text[:cut].strip(), text[cut:].strip()
                 if part:
-                    self.state["outbox"].append(part)
+                    self.state["outbox"].append(part if text or not keys else {"text": part, "keys": keys})
             self.save()
             self.wake.notify_all()
 
@@ -261,8 +366,12 @@ class Bot:
                 while not self.state["outbox"] or not self.state["owner"]:
                     self.wake.wait()
                 part, owner = self.state["outbox"][0], self.state["owner"]
+            extra = {}
+            if isinstance(part, dict):
+                extra = {"reply_markup": {"inline_keyboard": [[{"text": t, "callback_data": d}] for t, d in part["keys"]]}}
+                part = part["text"]
             try:
-                self.call("sendMessage", chat_id=owner, text=part)
+                self.call("sendMessage", chat_id=owner, text=part, **extra)
             except Exception as e:
                 code = getattr(e, "code", 0)
                 if code != 400:  # 400 = Телеграм не примет этот текст никогда, остальное повторяем
@@ -364,6 +473,158 @@ class Bot:
                 if re.search("no API key|no adapter registered", str(error)) else "")
         return f"DSH не закончила задание: {error or reason.get('kind') or 'причина не указана'}{hint}"
 
+    # --- вопросы DSH ---
+    def watch(self, job, wait):
+        """Принимает вопросы DSH к своей сессии и передаёт ей готовые ответы. False = потока событий нет."""
+        if not self.feed:
+            if time.time() < self.feed_after:
+                time.sleep(wait)
+                return False
+            try:
+                self.feed = Feed(self.dsh)
+            except OSError as e:
+                log("Поток событий DSH недоступен:", e)
+                self.feed_after = time.time() + 15
+                return False
+        try:
+            events = self.feed.read(wait)
+        except (OSError, ValueError, KeyError) as e:
+            log("Поток событий DSH прервался:", e)
+            self.hang_up()
+            return False
+        for e in events:
+            if e["type"] == "ready":
+                self.client = e["clientId"]
+                for ask in self.asks.values():  # открытые вопросы DSH сейчас пришлёт снова
+                    ask["lost"] = time.time()
+            elif e["type"] == "cancel":
+                self.drop(e["eventId"])
+            elif e["type"] == "waterfall" and e["agentId"] == job["session"] and e["event"] in ("approval/request", "user-questions/request"):
+                if e["eventId"] in self.asks:
+                    self.asks[e["eventId"]]["lost"] = None
+                    continue
+                ask = {"id": e["eventId"], "request": e["request"], "allow": e["event"] == "approval/request",
+                       "answers": [], "names": [], "done": None, "lost": None}
+                if ask["allow"]:
+                    ask["what"] = self.what(job, e["request"])
+                with self.lock:
+                    self.asks[ask["id"]] = ask
+                    if len(self.asks) == 1:
+                        self.show(ask)
+        for ask in list(self.asks.values()):
+            if ask["lost"]:
+                if time.time() - ask["lost"] > 5:
+                    self.drop(ask["id"])
+            elif ask["done"] is not None:
+                try:
+                    self.dsh.remote("$events/result", {"clientId": self.client, "eventId": ask["id"],
+                                                       "outcome": {"kind": "result", "value": ask["done"]}})
+                except DshError as e:  # поток сменился: откроем новый и отправим ещё раз
+                    log("Ответ на вопрос не принят, повторю:", e)
+                    self.hang_up()
+                    return True
+                self.drop(ask["id"], "Передано DSH: " + "; ".join(ask["names"]))
+        return True
+
+    def hang_up(self):
+        if self.feed:
+            self.feed.close()
+        self.feed = None
+
+    def drop(self, number, note="Вопрос снят: на него ответили в окне DSH или вышло время."):
+        with self.lock:
+            first = next(iter(self.asks), None)
+            if self.asks.pop(number, None) and first == number:
+                self.say(note)
+                if self.asks:
+                    self.show(next(iter(self.asks.values())))
+
+    def what(self, job, request):
+        """Что именно просят разрешить: команда или аргументы инструмента целиком."""
+        try:
+            page = self.dsh.call("events", address={"kind": "session", "sessionId": job["session"]}, maxMessages=40)
+            args = arguments(page["records"], request["callId"]) if request.get("callId") else None
+        except (DshError, KeyError):
+            args = None
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        if isinstance(args, dict):
+            return "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
+        return args
+
+    def show(self, ask):
+        key, q = ask["id"][:8], ask["request"]
+        if ask["allow"]:
+            text = f"DSH просит разрешение: {q.get('toolName')}\n" + (q.get("reason") or "")
+            keys = [("Разрешить один раз", key + ":0:y"), ("Отклонить", key + ":0:n")]
+            if not ask["what"] or len(ask["what"]) > 10000:  # вслепую не разрешаем
+                keys.pop(0)
+                return self.say(text + "\n\nПоказать действие целиком не получилось. Посмотрите его и разрешите в окне DSH.", keys)
+            return self.say(f"{text}\n\n{ask['what']}", keys)
+        n = len(ask["answers"])
+        item, total = q["questions"][n], len(q["questions"])
+        options, fixed = item.get("options") or [], (item.get("intent") or {}).get("kind") == "approval"
+        lines = ["DSH спрашивает" + (f" ({n + 1} из {total})" if total > 1 else "") + ":", item["question"], item.get("detail") or "", ""]
+        lines += [f"{i}. {o['label']}" + (f" - {o['description']}" if o.get("description") else "") for i, o in enumerate(options, 1)]
+        many = item.get("multiSelect") and options
+        lines += ["", "Нажмите кнопку." if fixed else "Напишите номера через запятую или свой ответ." if many else
+                  "Нажмите кнопку или напишите свой ответ." if options else "Напишите ответ сообщением."]
+        keys = [] if many else [(f"{i}. {o['label']}"[:60], f"{key}:{n}:{i - 1}") for i, o in enumerate(options, 1)]
+        self.say(re.sub(r"\n{3,}", "\n\n", "\n".join(lines)), keys + ([] if fixed else [("Пропустить", f"{key}:{n}:s")]))
+
+    def take(self, ask, picked, custom=None):
+        """Записывает ответ на текущий вопрос; после последнего отдаёт весь набор в watch."""
+        item = ask["request"]["questions"][len(ask["answers"])]
+        ask["answers"].append(dict({"id": item["id"], "selected": picked}, **({"custom": custom} if custom else {})))
+        ask["names"].append(custom or ", ".join(picked) or "пропущено")
+        if len(ask["answers"]) == len(ask["request"]["questions"]):
+            ask["done"] = {"answers": ask["answers"]}
+        else:
+            self.show(ask)
+
+    def on_text(self, text):
+        """Сообщение, пока DSH ждёт ответа. False = вопроса нет, это обычное задание."""
+        ask = next(iter(self.asks.values()), None)
+        if not ask or ask["done"] is not None:
+            return False
+        item = None if ask["allow"] else ask["request"]["questions"][len(ask["answers"])]
+        kind = item and (item.get("intent") or {}).get("kind")
+        if ask["allow"] or kind == "approval":
+            self.say("DSH ждёт разрешения. Ответьте кнопкой под запросом или остановите задание: /stop")
+            return True
+        options = [o["label"] for o in item.get("options") or []]
+        numbers = [int(x) for x in re.findall(r"\d+", text)] if re.fullmatch(r"[\d\s,.;]+", text) else []
+        if not kind and numbers and all(1 <= x <= len(options) for x in numbers) and (item.get("multiSelect") or len(numbers) == 1):
+            self.take(ask, [options[x - 1] for x in dict.fromkeys(numbers)])
+        else:
+            self.take(ask, [], text)
+        return True
+
+    def on_button(self, query):
+        """Кнопка привязана к своему вопросу: нажатие под старым сообщением ничего не решает."""
+        if (query.get("from") or {}).get("id") != self.state["owner"] or self.state["owner"] is None:
+            return
+        key, n, choice = (str(query.get("data")).split(":") + ["", ""])[:3]
+        ask, note = next(iter(self.asks.values()), None), "Этот вопрос уже закрыт"
+        if ask and ask["done"] is None and ask["id"][:8] == key and n == str(len(ask["answers"])):
+            note = "Принято"
+            if ask["allow"]:
+                ask["done"] = "allowed-once" if choice == "y" else "rejected"
+                ask["names"] = ["разрешено один раз" if choice == "y" else "отклонено"]
+            else:
+                self.take(ask, [] if choice == "s" else [ask["request"]["questions"][int(n)]["options"][int(choice)]["label"]])
+        threading.Thread(target=self.close_button, args=(query, note), daemon=True).start()
+
+    def close_button(self, query, note):
+        try:
+            self.call("answerCallbackQuery", callback_query_id=query["id"], text=note)
+            self.call("editMessageReplyMarkup", chat_id=self.state["owner"], message_id=query["message"]["message_id"])
+        except Exception as e:
+            log("Кнопка не убрана:", type(e).__name__, e)
+
     def stop_job(self, job):
         """Останавливает своё задание, не трогая чужой ход, запущенный из окна DSH."""
         if job.get("seq"):
@@ -379,6 +640,7 @@ class Bot:
     def run_job(self, job):
         sent = asked = offline = False
         while True:
+            live = False
             try:
                 if not sent:
                     if not job.get("session"):
@@ -391,6 +653,7 @@ class Bot:
                     self.dsh.call("prompt", requestId=job["id"], sessionId=job["session"], mode="queue",
                                   content=[{"type": "text", "text": job["text"]}])
                     sent = True
+                live = self.watch(job, 1.5)
                 if self.stopping:
                     self.stopping = False
                     done = self.stop_job(job)
@@ -400,9 +663,9 @@ class Bot:
                 if answer is not None:
                     return answer
                 waits = bool(self.dsh.call("state", sessionId=job["session"]).get("pendingInput"))
-                if waits and not asked:
+                if waits and not asked and not live:
                     self.say("DSH ждёт вашего ответа или разрешения в своём окне. Отсюда ответить нельзя, можно только /stop.")
-                asked, offline = waits, False
+                asked, offline = waits and not live, False
             except (OSError, http.client.HTTPException) as e:
                 if self.stopping and not sent:
                     self.stopping = False
@@ -410,8 +673,9 @@ class Bot:
                 if not offline:
                     log("Нет связи с DSH:", type(e).__name__, e)
                 offline, sent = True, False
+                self.hang_up()
                 self.dsh.ensure()
-            time.sleep(1.5)
+                time.sleep(1.5)
 
     def worker(self):
         while True:
@@ -437,6 +701,8 @@ class Bot:
                 log("Сбой:", type(e).__name__, e)
                 answer = f"Не получилось: {e}\n\nЕсли сессия недоступна, выберите другую: /sessions или /new"
             with self.lock:
+                self.hang_up()
+                self.asks.clear()
                 self.state["running"] = None
                 self.say(answer)
 
@@ -501,6 +767,7 @@ class Bot:
             self.say(HELP)
         elif command == "/status":
             busy = f"Работаю {int((time.time() - self.started) / 60)} мин." if self.state["running"] else "Свободна."
+            busy += "\nDSH ждёт вашего ответа." if self.asks else ""
             self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nСессия: {self.state['title'] or 'выберется по первому сообщению'}")
         elif command == "/sessions":
             threading.Thread(target=self.show_sessions, daemon=True).start()
@@ -517,6 +784,7 @@ class Bot:
                 self.say("Нет такого номера. Сначала /sessions")
         elif command == "/stop":
             self.state["queue"].clear()
+            self.asks.clear()
             if self.state["running"]:
                 self.stopping = True
             else:
@@ -525,7 +793,7 @@ class Bot:
             self.say("Понимаю только текст. Файлы положите в папку проекта и напишите их имена.")
         elif text.startswith("/") and command != "/new":
             self.say("Неизвестная команда.\n" + HELP)
-        else:
+        elif command == "/new" or not self.on_text(text):
             if self.state["running"] is not None:
                 self.say("Принято, выполню после текущего задания.")
             self.state["queue"].append({"id": "tg-" + uuid.uuid4().hex, "text": "/new" if command == "/new" else text})
@@ -539,7 +807,7 @@ class Bot:
         quiet = False
         while True:
             try:
-                updates = self.call("getUpdates", 70, offset=self.state["offset"], timeout=self.cfg.get("poll_sec", 50), allowed_updates=["message"])
+                updates = self.call("getUpdates", 70, offset=self.state["offset"], timeout=self.cfg.get("poll_sec", 50), allowed_updates=["message", "callback_query"])
                 if quiet:
                     log("Связь с Телеграмом восстановлена")
                 quiet = False
@@ -555,7 +823,10 @@ class Bot:
             for u in updates:
                 with self.lock:
                     try:
-                        self.on_message(u.get("message") or {})
+                        if u.get("callback_query"):
+                            self.on_button(u["callback_query"])
+                        else:
+                            self.on_message(u.get("message") or {})
                     except Exception as e:
                         log("Сообщение не обработано:", type(e).__name__, e)
                     self.state["offset"] = u["update_id"] + 1
