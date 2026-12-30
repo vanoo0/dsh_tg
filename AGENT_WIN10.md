@@ -25,7 +25,7 @@
 
 3. Скачай скрипт. Если папки `C:\dsh_tg` нет:
 
-   `git clone -b dsh-tg --single-branch https://github.com/vanoo0/Toucan_V2.git C:\dsh_tg`
+   `git clone https://github.com/vanoo0/dsh_tg.git C:\dsh_tg`
 
    Если папка уже есть:
 

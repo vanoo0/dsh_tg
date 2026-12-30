@@ -11,7 +11,7 @@
 2. Нужны Python 3 и DSH с настроенной моделью: приложение DSH Desktop (0.3 или новее) либо `dsh web` (0.2.2 или новее).
 3. Скачайте скрипт:
 
-       git clone -b dsh-tg --single-branch https://github.com/vanoo0/Toucan_V2.git C:\dsh_tg
+       git clone https://github.com/vanoo0/dsh_tg.git C:\dsh_tg
 
    Обновить потом: закрыть окно скрипта и выполнить `git -C C:\dsh_tg pull`.
 4. Скопируйте `config.example.json` в `config.json` и впишите токен бота.
