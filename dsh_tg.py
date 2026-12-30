@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 WIN = os.name == "nt"
 HELP = ("Пишите задание обычным текстом.\n"
         "/sessions - список сессий DSH\n/use 2 - перейти в сессию номер 2 из списка\n/new - новая сессия\n"
-        "/model - список моделей, /model 2 - выбрать вторую\n"
+        "/model - список моделей, /model 2 - выбрать вторую, /model glm - найти\n"
         "/stop - остановить задание и очистить очередь\n/status - что сейчас происходит")
 
 
@@ -174,6 +174,7 @@ class Dsh:
         """Модели, готовые к работе: те, что DSH показывает в своём списке выбора."""
         found = self.remote("models/catalog", {})
         ready = [{"provider": g["id"], "model": m["id"]} for g in found["groups"] for m in g["models"]]
+        self.failed = [f.get("name") or f.get("id") or f.get("provider") or "?" for f in found.get("failures") or []]
         return ready, found.get("default") or {}
 
     def sessions(self):
@@ -437,7 +438,7 @@ class Bot:
         except Exception as e:
             self.say(f"Не получилось прочитать сессии: {e or 'DSH требует вход'}")
 
-    def show_models(self, number):
+    def show_models(self, number, word=""):
         try:
             ready, _ = self.dsh.models()
             session = self.state["session"]
@@ -449,9 +450,19 @@ class Bot:
                 self.dsh.call("selectModel", sessionId=session, **ready[number - 1])
                 return self.say(f"Модель сессии: {ready[number - 1]['model']}. DSH запомнила её и для новых сессий.")
             now = next((model_of(x) for x in self.dsh.call("list")["items"] if x["sessionId"] == session), {})
-            lines = [f"{i}. {m['model']} ({m['provider']})" + (" - выбрана" if same(now, m) else "") for i, m in enumerate(ready[:50], 1)]
-            self.say("\n".join(lines) + "\n\nВыбрать: /model номер" if lines else
-                     "В этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, и добавьте свою модель.")
+            if not ready:
+                return self.say("В этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, и добавьте свою модель.")
+            lines, group = [], None
+            for i, m in enumerate(ready, 1):  # номера общие, поэтому годятся и после поиска
+                if word not in (m["provider"] + " " + m["model"]).lower():
+                    continue
+                if m["provider"] != group:
+                    group = m["provider"]
+                    lines.append(f"\n{group}:")
+                lines.append(f"{i}. {m['model']}" + (" - выбрана" if same(now, m) else ""))
+            if self.dsh.failed:
+                lines.append("\nНе ответили провайдеры: " + ", ".join(map(str, self.dsh.failed)))
+            self.say("\n".join(lines) + "\n\nВыбрать: /model номер. Искать: /model часть названия" if lines else "Ничего не найдено: /model")
         except Exception as e:
             self.say(f"Не получилось: {e or 'DSH требует вход'}")
 
@@ -483,9 +494,10 @@ class Bot:
             self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nСессия: {self.state['title'] or 'выберется по первому сообщению'}")
         elif command == "/sessions":
             threading.Thread(target=self.show_sessions, daemon=True).start()
-        elif re.fullmatch(r"/model\s*\d*", command):
-            number = int(re.sub(r"\D", "", command) or 0)
-            threading.Thread(target=self.show_models, args=(number,), daemon=True).start()
+        elif re.fullmatch(r"/model(\s.*|\d+)?", command):
+            rest = command[6:].strip()
+            args = (int(rest), "") if rest.isdecimal() else (0, rest)
+            threading.Thread(target=self.show_models, args=args, daemon=True).start()
         elif re.fullmatch(r"/use\s*\d+", command):
             n = int(re.sub(r"\D", "", command))
             if 1 <= n <= len(self.shown):
