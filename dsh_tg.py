@@ -4,7 +4,7 @@
 с выбранной там моделью. Ответ в чат отправляет этот скрипт, а не модель.
 Нужен только Python 3.8+, без пакетов.
 """
-import base64, http.client, json, os, re, secrets, shutil, signal, socket, ssl, subprocess, sys, threading, time, uuid
+import base64, http.client, json, os, queue, re, secrets, shutil, signal, socket, ssl, subprocess, sys, threading, time, uuid
 import urllib.error, urllib.request
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -17,11 +17,30 @@ HELP = ("Пишите задание обычным текстом.\n"
         "/stop - остановить задание и очистить очередь\n/status - что сейчас происходит")
 
 
+SCREEN = queue.Queue()
+
+
+def screen():
+    """Печатает журнал в окно. Выделение мышью в окне Windows останавливает печать, поэтому она в своём потоке."""
+    while True:
+        line = SCREEN.get()
+        try:
+            print(line, flush=True)
+        except (OSError, ValueError):
+            pass
+        SCREEN.task_done()
+
+
 def log(*parts):
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(p) for p in parts)
-    print(line, flush=True)
     with open(HERE / "dsh_tg.log", "a", encoding="utf-8") as f:
         f.write(line + "\n")
+    SCREEN.put(line)
+
+
+def short(text):
+    text = " ".join(text.split())
+    return text if len(text) <= 80 else text[:79] + "…"
 
 
 def load_config():
@@ -312,6 +331,7 @@ class Bot:
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.started, self.stopping, self.shown = 0.0, False, []
+        self.moved, self.last = 0.0, None  # когда в сессии задания появилось последнее событие и его номер
         self.state = {"offset": 0, "owner": None, "session": None, "title": "", "cookie": None,
                       "queue": [], "running": None, "outbox": []}
         self.state_file = HERE / "state.json"
@@ -446,6 +466,9 @@ class Bot:
         """Ищет в журнале сессии своё сообщение и конец его хода. Возвращает ответ или None."""
         page = self.dsh.call("events", address={"kind": "session", "sessionId": job["session"]}, maxMessages=40 if job.get("seq") else 200)
         events = [r["event"] for r in page["records"]]
+        last = max((e["seq"] for e in events), default=None)
+        if last != self.last:
+            self.last, self.moved = last, time.time()
         for e in events:
             if e["type"] == "user/message" and (e["data"].get("source") or {}).get("rpcId") == job["id"]:
                 with self.lock:
@@ -677,7 +700,17 @@ class Bot:
                 self.dsh.ensure()
                 time.sleep(1.5)
 
+    def progress(self):
+        """Что с текущим заданием, для /status."""
+        job, now = self.state["running"], time.time()
+        if not job:
+            return "Свободна."
+        step = ("DSH его выполняет" if job.get("seq") else "DSH его ещё не начала") + (
+            f", последнее событие в сессии {int((now - self.moved) / 60)} мин. назад" if self.moved else "")
+        return f"Работаю {int((now - self.started) / 60)} мин.\nЗадание: «{short(job['text'])}»\n{step}."
+
     def worker(self):
+        old = self.state["running"]  # осталось от прошлого запуска
         while True:
             with self.lock:
                 while not self.state["queue"] and not self.state["running"]:
@@ -687,8 +720,11 @@ class Bot:
                     self.stopping = False
                     self.save()
                 job, self.started = self.state["running"], time.time()
+                self.moved, self.last = 0.0, None
             threading.Thread(target=self.typing, args=(job,), daemon=True).start()
-            log("Задание:", job["text"][:80].replace("\n", " "))
+            log("Продолжаю задание:" if job is old else "Задание:", short(job["text"]))
+            if job is old:
+                self.say(f"Бот перезапущен. Продолжаю задание, которое не успел закончить: «{short(job['text'])}»\nОтменить его и очередь: /stop")
             try:
                 if job["text"] == "/new":
                     self.dsh.ensure()
@@ -766,7 +802,7 @@ class Bot:
         if command in ("/start", "/help"):
             self.say(HELP)
         elif command == "/status":
-            busy = f"Работаю {int((time.time() - self.started) / 60)} мин." if self.state["running"] else "Свободна."
+            busy = self.progress()
             busy += "\nDSH ждёт вашего ответа." if self.asks else ""
             self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nСессия: {self.state['title'] or 'выберется по первому сообщению'}")
         elif command == "/sessions":
@@ -866,6 +902,7 @@ class Bot:
 
 if __name__ == "__main__":
     config = load_config()
+    threading.Thread(target=screen, daemon=True).start()
     guard = socket.socket()  # вторая копия на том же ПК не запустится
     try:
         guard.bind(("127.0.0.1", int(config.get("guard_port", 47831))))
@@ -875,3 +912,7 @@ if __name__ == "__main__":
         Bot(config).main()
     except KeyboardInterrupt:
         log("Остановлено с клавиатуры")
+    finally:
+        until = time.time() + 1  # дать окну допечатать, но не ждать замершее
+        while SCREEN.unfinished_tasks and time.time() < until:
+            time.sleep(0.05)
