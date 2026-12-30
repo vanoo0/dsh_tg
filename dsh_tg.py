@@ -85,7 +85,10 @@ class Dsh:
         m = re.search(r"[?&]token=([\w-]+)", link or "")
         if not m:
             return False
-        status, cookie, _ = self.http("GET", "/?token=" + m.group(1))
+        try:
+            status, cookie, _ = self.http("GET", "/?token=" + m.group(1), wait=10)
+        except (OSError, http.client.HTTPException):
+            return False  # порт ещё не отвечает
         if status != 303 or not cookie:
             return False
         self.store(cookie.split(";")[0])
@@ -119,13 +122,19 @@ class Dsh:
             self.proc = subprocess.Popen([exe, "web", "--port", str(self.url.port or 80)], cwd=self.cfg.get("project") or str(Path.home()),
                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=not WIN)
             threading.Thread(target=self.read_output, args=(self.proc,), daemon=True).start()
-        for _ in range(120):
+        until = time.time() + float(self.cfg.get("start_sec", 180))
+        while time.time() < until:
             if self.link and self.login(self.link):
                 return self.call("list")
             if self.proc.poll() is not None:
                 break
             time.sleep(0.5)
-        raise DshError("DSH не запустилась, причина в dsh_web.log")
+        code = self.proc.poll()
+        self.close()  # иначе недозапущенная DSH останется и займёт порт
+        time.sleep(0.5)
+        tail = (HERE / "dsh_web.log").read_text(encoding="utf-8", errors="replace").strip()[-1500:]
+        raise DshError(("DSH не напечатала ссылку для входа за отведённое время" if code is None else f"DSH закрылась при запуске, код {code}")
+                       + ". Её вывод (dsh_web.log):\n" + (tail or "(пусто)"))
 
     def close(self):
         """Закрывает только ту DSH, которую запустил этот скрипт."""
