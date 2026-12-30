@@ -6,7 +6,7 @@
 """
 import base64, http.client, json, os, queue, re, secrets, shutil, signal, socket, ssl, subprocess, sys, threading, time, uuid
 import urllib.error, urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -14,7 +14,11 @@ WIN = os.name == "nt"
 HELP = ("Пишите задание обычным текстом.\n"
         "/sessions - список сессий DSH\n/use 2 - перейти в сессию номер 2 из списка\n/new - новая сессия\n"
         "/model - список моделей, /model 2 - выбрать вторую, /model glm - найти\n"
-        "/stop - остановить задание и очистить очередь\n/status - что сейчас происходит")
+        "/file имя - прислать файл из папки проекта, /file без имени - что в ней есть\n"
+        "/stop - остановить задание и очистить очередь\n/status - что сейчас происходит\n"
+        "Файлы и фото тоже можно присылать: с подписью это сразу задание, без подписи бот спросит, что с ними делать.")
+MB = 1024 * 1024
+IMAGES = ((rb"\x89PNG\r\n", "image/png"), (rb"\xff\xd8\xff", "image/jpeg"), (rb"GIF8", "image/gif"), (rb"RIFF....WEBP", "image/webp"))
 
 
 SCREEN = queue.Queue()
@@ -214,6 +218,46 @@ def title(s):
     return ((s.get("projections") or {}).get("values") or {}).get("title") or s["sessionId"]
 
 
+def safe_name(name):
+    """Имя файла из Телеграма без путей и знаков, недопустимых в Windows."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    stem, dot, end = name.rpartition(".")
+    stem, end = (stem, dot + end[:15]) if dot else (name, "")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", stem or end):
+        stem = "_" + stem
+    return (stem[:80] + end) or "file"
+
+
+def attached(m):
+    """Вложение из сообщения Телеграма или None."""
+    if m.get("photo"):
+        f, name = max(m["photo"], key=lambda p: p.get("width", 0) * p.get("height", 0)), ".jpg"
+    else:
+        # у GIF есть и animation, и document с тем же файлом
+        kinds = {"animation": ".mp4", "document": "", "video": ".mp4", "audio": ".mp3", "voice": ".ogg", "video_note": ".mp4"}
+        kind = next((k for k in kinds if m.get(k)), None)
+        if not kind:
+            return None
+        f, name = m[kind], kinds[kind]
+    name = f.get("file_name") or time.strftime("%Y%m%d_%H%M%S", time.localtime(m.get("date"))) + f"_{m.get('message_id', 0)}{name}"
+    return {"file": f["file_id"], "name": safe_name(name), "size": f.get("file_size") or 0, "group": m.get("media_group_id")}
+
+
+def doing(events):
+    """Одной строкой, чем DSH занята: по событиям хода после сообщения владельца."""
+    done = {e["data"]["message"].get("toolCallId") for e in events if e["type"] == "tool/result"}
+    calls = [e["data"] for e in events if e["type"] == "tool/call"]
+    now = next((c for c in reversed(calls) if c.get("callId") not in done), None)
+    if not now:
+        return "думает над ответом" + (f", команд выполнено: {len(calls)}" if calls else "")
+    try:
+        args = json.loads(now["arguments"]) if isinstance(now.get("arguments"), str) else now.get("arguments") or {}
+        detail = next((str(args[k]) for k in ("command", "file_path", "path", "pattern", "query", "url", "description") if args.get(k)), "")
+    except (ValueError, AttributeError, TypeError):
+        detail = ""
+    return f"{now.get('name')} {' '.join(detail.split())[:200]}".strip()
+
+
 class Feed:
     """Поток событий DSH (WebSocket): по нему она присылает вопросы и запросы разрешений."""
 
@@ -327,13 +371,15 @@ class TgError(Exception):
 class Bot:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.api = cfg.get("api", "https://api.telegram.org") + "/bot" + cfg["token"] + "/"
+        host = cfg.get("api", "https://api.telegram.org")
+        self.api, self.files = host + "/bot" + cfg["token"] + "/", host + "/file/bot" + cfg["token"] + "/"
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.started, self.stopping, self.shown = 0.0, False, []
         self.moved, self.last = 0.0, None  # когда в сессии задания появилось последнее событие и его номер
+        self.step, self.warned, self.menu = "", None, None  # чем занята DSH, о какой тишине сказано, показанные модели
         self.state = {"offset": 0, "owner": None, "session": None, "title": "", "cookie": None,
-                      "queue": [], "running": None, "outbox": []}
+                      "queue": [], "running": None, "outbox": [], "files": []}
         self.state_file = HERE / "state.json"
         if self.state_file.exists():
             self.state.update(json.loads(self.state_file.read_text(encoding="utf-8")))
@@ -353,7 +399,10 @@ class Bot:
             self.save()
 
     def call(self, method, wait=20, **args):
-        req = urllib.request.Request(self.api + method, json.dumps(args).encode(), {"Content-Type": "application/json"})
+        return self.post(method, json.dumps(args).encode(), "application/json", wait)
+
+    def post(self, method, body, kind, wait):
+        req = urllib.request.Request(self.api + method, body, {"Content-Type": kind})
         try:
             with urllib.request.urlopen(req, timeout=wait) as r:
                 return json.load(r)["result"]
@@ -388,7 +437,8 @@ class Bot:
                 part, owner = self.state["outbox"][0], self.state["owner"]
             extra = {}
             if isinstance(part, dict):
-                extra = {"reply_markup": {"inline_keyboard": [[{"text": t, "callback_data": d}] for t, d in part["keys"]]}}
+                keys, wide = [{"text": t, "callback_data": d} for t, d in part["keys"]], 2 if len(part["keys"]) > 10 else 1
+                extra = {"reply_markup": {"inline_keyboard": [keys[i:i + wide] for i in range(0, len(keys), wide)]}}
                 part = part["text"]
             try:
                 self.call("sendMessage", chat_id=owner, text=part, **extra)
@@ -455,20 +505,56 @@ class Bot:
                 self.say(note)
 
     def typing(self, job):
+        """Пока идёт задание: «печатает…» и одно обновляемое сообщение о ходе работы. В конце оно удаляется."""
+        begin, shown, pause = time.time(), None, 0.0
         while self.state["running"] is job:
             try:
                 self.call("sendChatAction", wait=5, chat_id=self.state["owner"], action="typing")
+                text = (f"Работаю {int((time.time() - begin) / 60)} мин.\n"
+                        + ("Жду вашего ответа." if self.asks else "Сейчас: " + self.step if self.step else "DSH задание ещё не начала."))
+                if self.cfg.get("progress", True) and time.time() - begin > 12 and time.time() > pause and text != shown and self.state["running"] is job:
+                    if job.get("note"):
+                        self.call("editMessageText", wait=5, chat_id=self.state["owner"], message_id=job["note"], text=text)
+                    else:
+                        made = self.call("sendMessage", wait=5, chat_id=self.state["owner"], text=text, disable_notification=True)
+                        with self.lock:
+                            job["note"] = made["message_id"]
+                            self.save()
+                    shown = text
+            except TgError as e:
+                if e.code == 400:
+                    shown = text  # сообщение уже такое же или удалено владельцем
+                pause = time.time() + e.wait
             except Exception:
                 pass
             time.sleep(4)
+        if job.get("note"):
+            try:
+                self.call("deleteMessage", chat_id=self.state["owner"], message_id=job["note"])
+            except Exception as e:
+                log("Сообщение о ходе работы не удалено:", type(e).__name__, e)
+
+    def tray(self):
+        """Состояние для значка в трее. Пишет поверх файла: замену открытого файла Windows не разрешает."""
+        old = None
+        while True:
+            job = self.state["running"]
+            new = json.dumps({"mode": "ask" if job and self.asks else "work" if job else "on", "text": short(job["text"]) if job else ""})
+            if new != old:
+                try:
+                    (HERE / "status.json").write_text(new, encoding="utf-8")
+                    old = new
+                except OSError:
+                    pass
+            time.sleep(1)
 
     def look(self, job):
         """Ищет в журнале сессии своё сообщение и конец его хода. Возвращает ответ или None."""
         page = self.dsh.call("events", address={"kind": "session", "sessionId": job["session"]}, maxMessages=40 if job.get("seq") else 200)
         events = [r["event"] for r in page["records"]]
-        last = max((e["seq"] for e in events), default=None)
-        if last != self.last:
-            self.last, self.moved = last, time.time()
+        last = max(events, key=lambda e: e["seq"], default=None)
+        if last and last["seq"] != self.last:
+            self.last, self.moved = last["seq"], max(self.started, last.get("time", 0) / 1000)
         for e in events:
             if e["type"] == "user/message" and (e["data"].get("source") or {}).get("rpcId") == job["id"]:
                 with self.lock:
@@ -477,6 +563,7 @@ class Bot:
         if not job.get("seq"):
             return None
         after = [e for e in events if e["seq"] > job["seq"]]
+        self.step = doing(after)
         end = next((e for e in after if e["type"] == "turn/end"), None)
         if not end:
             return None
@@ -632,7 +719,21 @@ class Bot:
             return
         key, n, choice = (str(query.get("data")).split(":") + ["", ""])[:3]
         ask, note = next(iter(self.asks.values()), None), "Этот вопрос уже закрыт"
-        if ask and ask["done"] is None and ask["id"][:8] == key and n == str(len(ask["answers"])):
+        if key == "s":
+            note = "Принято"
+            threading.Thread(target=self.use, args=(n,), daemon=True).start()
+        elif key == "m":
+            note = "Список устарел, отправьте /model ещё раз"
+            if self.menu and self.menu[0] == n and self.menu[1] == self.state["session"]:
+                note = "Принято"
+                threading.Thread(target=self.choose_model, args=(self.menu[1], self.menu[2][int(choice)]), daemon=True).start()
+        elif key == "f":
+            note = "Файлы уже не ждут задания"
+            if self.state["files"]:
+                note = "Хорошо"
+                self.state["files"].clear()
+                self.say("Файлы не понадобятся, забыл о них.")
+        elif ask and ask["done"] is None and ask["id"][:8] == key and n == str(len(ask["answers"])):
             note = "Принято"
             if ask["allow"]:
                 ask["done"] = "allowed-once" if choice == "y" else "rejected"
@@ -647,6 +748,144 @@ class Bot:
             self.call("editMessageReplyMarkup", chat_id=self.state["owner"], message_id=query["message"]["message_id"])
         except Exception as e:
             log("Кнопка не убрана:", type(e).__name__, e)
+
+    # --- файлы ---
+    def folder(self):
+        """Папка проекта выбранной сессии."""
+        items = self.dsh.call("list")["items"]
+        known = self.dsh.sessions() if not self.state["session"] else []
+        now = next((x for x in items if x["sessionId"] == self.state["session"]), known[0] if known else {})
+        cwd = now.get("cwd") or self.cfg.get("project")
+        if not cwd or not Path(cwd).is_dir():
+            raise DshError("Не нашёл папку проекта этой сессии.")
+        return Path(cwd).resolve()
+
+    def on_file(self, m, f):
+        """Файл с подписью - задание, без подписи - ждёт следующего сообщения. Альбом приходит отдельными сообщениями."""
+        caption, group = (m.get("caption") or "").strip(), f["group"]
+        if f["size"] > 20 * MB:
+            return self.say(f"Файл {f['name']} больше 20 МБ, Телеграм не отдаёт такие ботам. Положите его в папку проекта сами.")
+        job = next((j for j in self.state["queue"] if group and j.get("group") == group), None)
+        if job:
+            job["files"].append(f)
+            job["after"] = time.time() + 2
+            return
+        waiting = self.state["files"]
+        same_group = [x for x in waiting if group and x["group"] == group]
+        if caption:
+            self.state["files"] = [x for x in waiting if x not in same_group]
+            return self.add_job(caption, same_group + [f], group)
+        waiting.append(f)
+        if not same_group:
+            self.say(f"Получил: {f['name']}. Что с этим сделать? Следующее сообщение с заданием уйдёт в DSH вместе с файлом.",
+                     [("Файл не нужен", "f:drop")])
+
+    def add_job(self, text, files=(), group=None):
+        job = {"id": "tg-" + uuid.uuid4().hex, "text": text}
+        if files:
+            job.update(files=list(files), group=group, after=time.time() + 2 if group else 0)
+        if self.state["running"] is not None:
+            self.say("Принято, выполню после текущего задания.")
+        self.state["queue"].append(job)
+        self.wake.notify_all()
+
+    def download(self, f, folder):
+        error = None
+        for _ in range(3):
+            try:
+                path = self.call("getFile", file_id=f["file"])["file_path"]
+                with urllib.request.urlopen(self.files + quote(path), timeout=60) as answer:
+                    data = answer.read(21 * MB)
+                break
+            except Exception as e:
+                error = e
+                time.sleep(2)
+        else:
+            raise DshError(f"Не удалось скачать {f['name']} из Телеграма: {type(error).__name__} {error}")
+        try:
+            folder.mkdir(exist_ok=True)
+            if not (folder / ".gitignore").exists():  # присланное не попадёт в git проекта
+                (folder / ".gitignore").write_text("*\n", encoding="utf-8")
+            stem, end, n = Path(f["name"]).stem, Path(f["name"]).suffix, 1
+            while True:
+                path = folder / (f["name"] if n == 1 else f"{stem} ({n}){end}")
+                try:
+                    with open(path, "xb") as out:
+                        out.write(data)
+                    return str(path)
+                except FileExistsError:
+                    n += 1
+        except OSError as e:
+            raise DshError(f"Не удалось сохранить {f['name']}: {e}") from None
+
+    def prompt(self, job):
+        """Отправляет задание в DSH. Повтор с тем же requestId она принимает один раз, поэтому после сбоя он безопасен."""
+        text, pictures = job["text"], []
+        for f in job.get("files") or []:
+            if not f.get("path"):
+                path = self.download(f, self.folder() / "telegram")
+                with self.lock:
+                    f["path"] = path
+                    self.save()
+            path = Path(f["path"])
+            data = path.read_bytes() if path.is_file() and path.stat().st_size <= 4 * MB else b""
+            kind = next((k for start, k in IMAGES if re.match(start, data, re.S)), None)
+            if kind:
+                pictures.append({"type": "image", "mediaType": kind, "name": path.name, "data": base64.b64encode(data).decode()})
+        if job.get("files"):
+            text += "\n\nФайлы, присланные через Телеграм, лежат на этом компьютере:\n" + "\n".join("- " + f["path"] for f in job["files"])
+        send = dict(requestId=job["id"], sessionId=job["session"], mode="queue")
+        content = [{"type": "text", "text": text}]
+        if pictures and not job.get("blind"):
+            try:
+                return self.dsh.call("prompt", content=content + pictures, **send)
+            except DshError as e:
+                log("DSH не приняла картинку:", e)
+                job["blind"] = True
+                self.say(f"Саму картинку модель этой сессии не увидит, DSH получила только путь к файлу. Причина: {e}")
+        self.dsh.call("prompt", content=content, **send)
+
+    def send_file(self, name):
+        try:
+            self.say_file(name)
+        except Exception as e:
+            log("Файл не отправлен:", type(e).__name__, e)
+            self.say(f"Не получилось отправить файл: {e or 'DSH требует вход'}")
+
+    def say_file(self, name):
+        root = self.folder()
+        path = (root / name.strip('"')).resolve()
+        if path != root and root not in path.parents:
+            return self.say(f"Этот файл вне папки проекта {root}. Отправляю только из неё.")
+        if not path.exists():
+            found, until = [], time.time() + 10
+            for top, folders, names in os.walk(root):
+                folders[:] = [d for d in folders if not d.startswith(".") and d != "node_modules"]
+                found += [Path(top) / n for n in names if n.lower() == path.name.lower()]
+                if len(found) > 10 or time.time() > until:
+                    break
+            if len(found) != 1:
+                return self.say("Таких файлов несколько, напишите путь:\n" + "\n".join(f"/file {x.relative_to(root)}" for x in found[:10])
+                                if found else f"Не нашёл {name} в папке {root}")
+            path = found[0].resolve()
+            if root not in path.parents:
+                return self.say("Этот файл на самом деле лежит вне папки проекта, не отправляю.")
+        if path.is_dir():
+            names = sorted((x.name + ("/" if x.is_dir() else "") for x in path.iterdir()), key=lambda x: (not x.endswith("/"), x.lower()))
+            return self.say(f"{path}\n\n" + "\n".join(names[:50]) + (f"\n…и ещё {len(names) - 50}" if len(names) > 50 else "")
+                            + "\n\nПрислать файл: /file имя")
+        home = self.dsh.link_file.parent.resolve()
+        if path in (HERE / "config.json", HERE / "state.json") or home in path.parents:
+            return self.say("В этом файле ключи или вход в DSH, в чат его не отправляю.")
+        size = path.stat().st_size
+        if not size or size > 50 * MB:
+            return self.say("Файл пустой." if not size else "Файл больше 50 МБ, Телеграм не примет его от бота.")
+        edge = uuid.uuid4().hex
+        title_ = path.name.replace('"', "_").replace("\n", "_")
+        body = (f'--{edge}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{self.state["owner"]}\r\n'
+                f'--{edge}\r\nContent-Disposition: form-data; name="document"; filename="{title_}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n").encode() + path.read_bytes() + f"\r\n--{edge}--\r\n".encode()
+        self.post("sendDocument", body, "multipart/form-data; boundary=" + edge, 300)
 
     def stop_job(self, job):
         """Останавливает своё задание, не трогая чужой ход, запущенный из окна DSH."""
@@ -672,9 +911,7 @@ class Bot:
                         with self.lock:
                             job["session"] = self.state["session"]
                             self.save()
-                    # Повтор с тем же requestId DSH принимает один раз, поэтому после сбоя он безопасен.
-                    self.dsh.call("prompt", requestId=job["id"], sessionId=job["session"], mode="queue",
-                                  content=[{"type": "text", "text": job["text"]}])
+                    self.prompt(job)
                     sent = True
                 live = self.watch(job, 1.5)
                 if self.stopping:
@@ -689,6 +926,11 @@ class Bot:
                 if waits and not asked and not live:
                     self.say("DSH ждёт вашего ответа или разрешения в своём окне. Отсюда ответить нельзя, можно только /stop.")
                 asked, offline = waits and not live, False
+                quiet = (time.time() - self.moved) / 60
+                if 0 < self.cfg.get("silent_min", 10) <= quiet and not waits and not self.asks and self.warned != self.last:
+                    self.warned = self.last
+                    self.say(f"DSH молчит {int(quiet)} мин.\n" + (f"Сейчас: {self.step}" if job.get("seq") else "Задание она ещё не начала, возможно, сессия занята другим.")
+                             + "\nЭто может быть долгая команда или зависание. Посмотрите сессию в окне DSH. Остановить: /stop")
             except (OSError, http.client.HTTPException) as e:
                 if self.stopping and not sent:
                     self.stopping = False
@@ -706,21 +948,21 @@ class Bot:
         if not job:
             return "Свободна."
         step = ("DSH его выполняет" if job.get("seq") else "DSH его ещё не начала") + (
-            f", последнее событие в сессии {int((now - self.moved) / 60)} мин. назад" if self.moved else "")
-        return f"Работаю {int((now - self.started) / 60)} мин.\nЗадание: «{short(job['text'])}»\n{step}."
+            f", последнее событие в сессии {int((now - self.moved) / 60)} мин. назад")
+        return f"Работаю {int((now - self.started) / 60)} мин.\nЗадание: «{short(job['text'])}»\n{step}." + (f"\nСейчас: {self.step}" if self.step else "")
 
     def worker(self):
         old = self.state["running"]  # осталось от прошлого запуска
         while True:
             with self.lock:
-                while not self.state["queue"] and not self.state["running"]:
-                    self.wake.wait()
+                while not self.state["running"] and (not self.state["queue"] or self.state["queue"][0].get("after", 0) > time.time()):
+                    self.wake.wait(0.5 if self.state["queue"] else None)  # альбому даём прийти целиком
                 if not self.state["running"]:
                     self.state["running"] = self.state["queue"].pop(0)
                     self.stopping = False
                     self.save()
                 job, self.started = self.state["running"], time.time()
-                self.moved, self.last = 0.0, None
+                self.moved, self.last, self.step, self.warned = self.started, None, "", None
             threading.Thread(target=self.typing, args=(job,), daemon=True).start()
             log("Продолжаю задание:" if job is old else "Задание:", short(job["text"]))
             if job is old:
@@ -746,9 +988,27 @@ class Bot:
         try:
             self.shown = self.dsh.sessions()[:10]
             lines = [f"{i}. {title(s)}" + (" (выбрана)" if s["sessionId"] == self.state["session"] else "") for i, s in enumerate(self.shown, 1)]
-            self.say("\n".join(lines) + "\n\nПерейти: /use номер" if lines else "Сессий пока нет.")
+            keys = [(f"{i}. {title(s)}"[:60], "s:" + s["sessionId"]) for i, s in enumerate(self.shown, 1) if len(s["sessionId"]) < 60]
+            self.say("\n".join(lines) + "\n\nНажмите кнопку или напишите /use номер" if lines else "Сессий пока нет.", keys)
         except Exception as e:
             self.say(f"Не получилось прочитать сессии: {e or 'DSH требует вход'}")
+
+    def use(self, session):
+        try:
+            found = next((s for s in self.dsh.sessions() if s["sessionId"] == session), None)
+            if not found:
+                return self.say("Этой сессии уже нет. Список: /sessions")
+            self.attach(session, title(found))
+            self.say(f"Следующие сообщения пойдут в сессию «{title(found)}».")
+        except Exception as e:
+            self.say(f"Не получилось: {e or 'DSH требует вход'}")
+
+    def choose_model(self, session, m):
+        try:
+            self.dsh.call("selectModel", sessionId=session, **m)
+            self.say(f"Модель сессии: {m['model']}. DSH запомнила её и для новых сессий.")
+        except Exception as e:
+            self.say(f"Не получилось: {e or 'DSH требует вход'}")
 
     def show_models(self, number, word=""):
         try:
@@ -759,12 +1019,11 @@ class Bot:
                     return self.say("Нет такого номера: /model")
                 if not session:
                     return self.say("Сначала выберите сессию: /sessions или /new")
-                self.dsh.call("selectModel", sessionId=session, **ready[number - 1])
-                return self.say(f"Модель сессии: {ready[number - 1]['model']}. DSH запомнила её и для новых сессий.")
+                return self.choose_model(session, ready[number - 1])
             now = next((model_of(x) for x in self.dsh.call("list")["items"] if x["sessionId"] == session), {})
             if not ready:
                 return self.say("В этой DSH нет настроенных моделей. Откройте её окно, Settings → Models, и добавьте свою модель.")
-            lines, group = [], None
+            lines, group, keys, stamp = [], None, [], uuid.uuid4().hex[:8]
             for i, m in enumerate(ready, 1):  # номера общие, поэтому годятся и после поиска
                 if word not in (m["provider"] + " " + m["model"]).lower():
                     continue
@@ -772,9 +1031,13 @@ class Bot:
                     group = m["provider"]
                     lines.append(f"\n{group}:")
                 lines.append(f"{i}. {m['model']}" + (" - выбрана" if same(now, m) else ""))
+                keys.append((f"{i}. {m['model']}"[:60], f"m:{stamp}:{i - 1}"))
             if self.dsh.failed:
                 lines.append("\nНе ответили провайдеры: " + ", ".join(map(str, self.dsh.failed)))
-            self.say("\n".join(lines) + "\n\nВыбрать: /model номер. Искать: /model часть названия" if lines else "Ничего не найдено: /model")
+            self.menu = (stamp, session, ready)
+            more = f" Кнопки есть для первых 60 моделей из {len(keys)}." if len(keys) > 60 else ""
+            self.say("\n".join(lines) + f"\n\nВыбрать: кнопка или /model номер. Искать: /model часть названия.{more}" if keys
+                     else "Ничего не найдено: /model", keys[:60] if session else None)
         except Exception as e:
             self.say(f"Не получилось: {e or 'DSH требует вход'}")
 
@@ -798,12 +1061,20 @@ class Bot:
         if who != self.state["owner"]:
             log("Чужое сообщение пропущено, id", who)
             return
+        f = attached(m)
+        if f:
+            return self.on_file(m, f)
+        file = re.fullmatch(r"(?is)/file(?:@\w+)?(?:\s+(.*))?", text)
+        if file:
+            threading.Thread(target=self.send_file, args=(file[1] or "",), daemon=True).start()
+            return
         command = text.lower().split("@")[0]
         if command in ("/start", "/help"):
             self.say(HELP)
         elif command == "/status":
             busy = self.progress()
             busy += "\nDSH ждёт вашего ответа." if self.asks else ""
+            busy += f"\nФайлов ждёт задания: {len(self.state['files'])}" if self.state["files"] else ""
             self.say(f"{busy}\nВ очереди: {len(self.state['queue'])}\nСессия: {self.state['title'] or 'выберется по первому сообщению'}")
         elif command == "/sessions":
             threading.Thread(target=self.show_sessions, daemon=True).start()
@@ -820,20 +1091,22 @@ class Bot:
                 self.say("Нет такого номера. Сначала /sessions")
         elif command == "/stop":
             self.state["queue"].clear()
+            self.state["files"].clear()
             self.asks.clear()
             if self.state["running"]:
                 self.stopping = True
             else:
                 self.say("Сейчас заданий нет.")
         elif not text:
-            self.say("Понимаю только текст. Файлы положите в папку проекта и напишите их имена.")
+            self.say("Понимаю текст, фото и файлы, а такие сообщения нет.")
         elif text.startswith("/") and command != "/new":
             self.say("Неизвестная команда.\n" + HELP)
         elif command == "/new" or not self.on_text(text):
-            if self.state["running"] is not None:
-                self.say("Принято, выполню после текущего задания.")
-            self.state["queue"].append({"id": "tg-" + uuid.uuid4().hex, "text": "/new" if command == "/new" else text})
-            self.wake.notify_all()
+            if command == "/new":
+                self.add_job("/new")
+            else:
+                files, self.state["files"] = self.state["files"], []
+                self.add_job(text, files)
 
     def new_code(self):
         self.code, self.tries = str(secrets.randbelow(10 ** 8)).zfill(8), 5
@@ -892,7 +1165,11 @@ class Bot:
             if self.state["owner"] is None:
                 self.new_code()
             self.save()
-        for job in (self.sender, self.worker):
+        news = HERE / "updated.txt"  # оставляет значок в трее после обновления
+        if news.exists():
+            self.say("Бот обновлён:\n" + "\n".join("- " + x for x in news.read_text(encoding="utf-8").splitlines()[-10:]))
+            news.unlink()
+        for job in (self.sender, self.worker) + ((self.tray,) if os.environ.get("DSH_TG_TRAY") else ()):
             threading.Thread(target=job, daemon=True).start()
         try:
             self.listen()

@@ -1,5 +1,8 @@
 config.json
 state.json
 state.tmp
+status.json
+updated.txt
+no_update
 *.log
 __pycache__/
