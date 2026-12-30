@@ -351,7 +351,8 @@ class Bot:
             return "Остановлено." + (f"\n\nПоследний ответ:\n{answer}" if answer else "")
         error = reason.get("error")
         error = error.get("message") if isinstance(error, dict) else error
-        hint = "\n\nУ выбранной модели нет ключа. Выберите свою: /model" if "no API key" in str(error) else ""
+        hint = ("\n\nМодель этой сессии здесь не настроена. Выберите свою: /model"
+                if re.search("no API key|no adapter registered", str(error)) else "")
         return f"DSH не закончила задание: {error or reason.get('kind') or 'причина не указана'}{hint}"
 
     def stop_job(self, job):
